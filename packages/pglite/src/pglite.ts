@@ -39,6 +39,7 @@ import {
 } from './initdb'
 
 import { pglUtils } from '@electric-sql/pglite-utils'
+import { PGliteTerminatedError } from './errors.js'
 
 class CurrentQuery {
   results: BackendMessage[] = []
@@ -89,6 +90,7 @@ export class PGlite
   #ready = false
   #closing = false
   #closed = false
+  #terminationError?: PGliteTerminatedError
   #relaxedDurability = false
 
   readonly waitReady: Promise<void>
@@ -770,7 +772,9 @@ export class PGlite
    * The ready state of the database
    */
   get ready() {
-    return this.#ready && !this.#closing && !this.#closed
+    return (
+      this.#ready && !this.#closing && !this.#closed && !this.#terminationError
+    )
   }
 
   /**
@@ -785,7 +789,14 @@ export class PGlite
    * @returns A promise that resolves when the database is closed
    */
   async close() {
-    await this._checkReady()
+    if (this.#terminationError) {
+      // The backend is already gone, but the host side of this instance - the
+      // filesystem, the registered function pointers, the saved exit code -
+      // still needs releasing, so closing has to remain possible.
+      if (this.#closed || this.#closing) return
+    } else {
+      await this._checkReady()
+    }
     this.#closing = true
 
     // Close all extensions
@@ -808,8 +819,14 @@ export class PGlite
         this.#log(`An error occured while closing the db`, e.toString())
       }
     } finally {
-      this.mod!.removeFunction(this.#pglite_socket_read)
-      this.mod!.removeFunction(this.#pglite_socket_write)
+      try {
+        this.mod!.removeFunction(this.#pglite_socket_read)
+        this.mod!.removeFunction(this.#pglite_socket_write)
+      } catch (e: any) {
+        // A terminated backend rejects any call back into the module; there is
+        // nothing left to release in that case.
+        this.#log(`An error occured while releasing the db`, e.toString())
+      }
     }
 
     // Close the filesystem
@@ -883,6 +900,10 @@ export class PGlite
    * Wait for the database to be ready
    */
   async _checkReady() {
+    if (this.#terminationError) {
+      // The backend is gone; re-entering it would arm the same spin again.
+      throw this.#terminationError
+    }
     if (this.#closing) {
       throw new Error('PGlite is closing')
     }
@@ -950,6 +971,21 @@ export class PGlite
             // that we call whenever the exception longjmp is executed
             // like this we also just need to setjmp only once, in a similar fashion to the original code.
             mod._PostgresMainLongJmp()
+          } else {
+            // Anything that is not the longjmp sentinel means the backend is no
+            // longer alive - it has exited (`ExitStatus`) or the module has been
+            // torn down under us (`RuntimeError`). A dead backend consumes no
+            // input, so `#readOffset` can never advance and
+            // `_pq_buffer_remaining_data()` can never drain: the loop condition
+            // stays true and we would spin here synchronously and forever,
+            // throwing and swallowing on every iteration, without ever yielding
+            // to the event loop. Give up on the connection instead.
+            this.#terminationError = new PGliteTerminatedError(
+              pgliteExitStatus,
+              e,
+            )
+            this.#ready = false
+            throw this.#terminationError
           }
           // even if there is an exception caused by one of the batched queries,
           // we need to continue processing the rest without throwing.
@@ -958,8 +994,12 @@ export class PGlite
         }
       }
     } finally {
-      mod._PostgresSendReadyForQueryIfNecessary()
-      mod._pgl_pq_flush()
+      // These re-enter the module, so they can only run while it is alive;
+      // against a dead backend they throw and would mask the error above.
+      if (!this.#terminationError) {
+        mod._PostgresSendReadyForQueryIfNecessary()
+        mod._pgl_pq_flush()
+      }
     }
 
     this.#outputData = []
